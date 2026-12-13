@@ -856,9 +856,18 @@ $("rotateBtn").addEventListener("click", async () => {
 
 // ---------- 事件监听 ----------
 
+// 窗口默认隐藏创建，首屏（地址/二维码/设备区）画好后再显示，
+// 避免 WebView2 初始化期间用户盯着一块白屏。Rust 侧另有 3 秒兜底显示。
+function showMainWindow() {
+  try {
+    window.__TAURI__?.window?.getCurrentWindow?.().show?.().catch(() => {});
+  } catch { /* 忽略，交给 Rust 兜底 */ }
+}
+
 async function init() {
   await refreshInfo();
   setDevices({ devices: [], count: 0, max: state.maxDevices });
+  showMainWindow();
   try {
     await listen("phone://message", (e) => onPhoneMessage(e.payload));
     await listen("phone://status", (e) => {
@@ -869,10 +878,10 @@ async function init() {
   } catch (err) {
     toast("事件监听初始化失败：" + err);
   }
-  // 启动时自动读一次系统剪贴板填入，省去手点「读取剪贴板」
-  try {
-    await loadClipboardToBox(true);
-  } catch { /* 忽略 */ }
+  // 剪贴板放到首屏之后异步读取：剪贴板若是一张大图，编码会明显拖慢启动。
+  setTimeout(() => {
+    loadClipboardToBox(true).catch(() => {});
+  }, 1200);
   // 定时刷新会话信息（IP 变化时更新二维码）
   setInterval(refreshInfo, 30000);
 }

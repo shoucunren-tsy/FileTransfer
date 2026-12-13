@@ -50,6 +50,11 @@ windows-sys = { version = "0.60", features = [
 # 运行时去访问 devUrl(localhost:1420) 而不是内嵌的 dist/，界面直接 ERR_CONNECTION_REFUSED。
 custom-protocol = ["tauri/custom-protocol"]
 
+[profile.release]
+# 更小的可执行文件 = 冷启动时更少的磁盘读取与杀毒扫描时间。
+lto = "thin"
+strip = true
+
 [lints.rust]
 # MSVC 链接器会向 stdout 打印本地化信息，稳定版 rustc 默认对此告警；
 # CI 用 `-D warnings`，这里显式放行，避免本地化输出导致构建失败。

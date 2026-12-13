@@ -47,8 +47,20 @@ pub fn run() {
             app.manage(state.clone());
 
             // Windows：便携运行时尽力补充防火墙端口规则；MSI 安装时会以管理员权限配置。
+            // 检查要拉起 netsh 子进程，放到后台线程，别挡住窗口出现。
             #[cfg(target_os = "windows")]
-            ensure_windows_firewall_rule();
+            std::thread::spawn(ensure_windows_firewall_rule);
+
+            // 窗口以隐藏状态创建，前端首屏画好后主动调用 show。
+            // 万一前端脚本没跑起来，这里兜底：8 秒后也把窗口露出来，避免进程没有可见窗口。
+            // 留足冷启动时间，别在 WebView2 还没画完时把白屏翻出来。
+            let show_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                if let Some(window) = show_handle.get_webview_window("main") {
+                    let _ = window.show();
+                }
+            });
 
             // 启动 WebSocket 服务（监听 0.0.0.0:8080，仅接受带正确 session 的连接）。
             let server_state = state.clone();
