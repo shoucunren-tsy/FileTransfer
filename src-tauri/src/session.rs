@@ -17,6 +17,15 @@ pub fn new_session_id() -> String {
         .collect()
 }
 
+/// 生成 128 位随机下载令牌（32 位十六进制），不可猜测。
+pub fn new_download_token() -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut rng = rand::thread_rng();
+    (0..32)
+        .map(|_| HEX[rng.gen_range(0..HEX.len())] as char)
+        .collect()
+}
+
 /// 获取局域网 IPv4 地址；找不到时回退到 127.0.0.1。
 ///
 /// 优先通过 UDP“连接”让系统选出默认路由对应的网卡地址（UDP connect 不会真正发包），
@@ -276,6 +285,8 @@ pub async fn rotate_session(
             .sink
             .try_send(tokio_tungstenite::tungstenite::Message::Close(None));
     }
+    // 旧会话的下载链接一律失效，避免旧二维码继续能取文件。
+    s.download_tokens.clear();
     // 旧会话未完成的接收传输全部作废，顺手删掉半截临时文件。
     let stale: Vec<_> = s.active_transfers.drain().map(|(_, t)| t.tmp).collect();
     s.emit_devices();

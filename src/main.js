@@ -19,8 +19,6 @@ const state = {
   clipboardPayload: null,
 };
 
-const MAX_CHUNK = 512 * 1024;
-
 // ---------- 基础工具 ----------
 
 function formatSize(n) {
@@ -195,8 +193,10 @@ function requireTargets(explicit) {
 
 function refreshSendButton() {
   const list = $("sendList");
-  const hasPending = !!list.querySelector('.file-item[data-path][data-send-state="pending"]');
-  $("sendSelectedBtn").disabled = !hasPending;
+  // 发过的文件仍可再发一次（手机刷新会丢掉已收到的条目，需要重新下发链接）；
+  // 只有「正在发送中」的文件要暂时挡住，避免重复点击。
+  const hasSendable = !!list.querySelector('.file-item[data-path]:not([data-send-state="sending"])');
+  $("sendSelectedBtn").disabled = !hasSendable;
 }
 
 // ---------- 手机消息处理 ----------
@@ -224,7 +224,10 @@ async function onPhoneMessage(raw) {
       const item = state.sending.get(key);
       if (item) {
         const ok = msg.status === "ok";
-        setTargetStatus(item.el, deviceId, ok ? "已送达" : `手机接收失败${msg.message ? "：" + msg.message : ""}`, ok ? "ok" : "err");
+        let text;
+        if (ok && msg.message === "download-started") text = "手机已开始下载";
+        else text = ok ? "已送达" : `手机接收失败${msg.message ? "：" + msg.message : ""}`;
+        setTargetStatus(item.el, deviceId, text, ok ? "ok" : "err");
         state.sending.delete(key);
       }
       break;
@@ -488,16 +491,19 @@ async function setupFileDrop() {
 }
 
 $("sendSelectedBtn").addEventListener("click", async () => {
-  const items = Array.from($("sendList").querySelectorAll(".file-item[data-path][data-send-state=\"pending\"]"));
-  if (!items.length) { toast("没有待发送文件"); return; }
+  const items = Array.from($("sendList").querySelectorAll(".file-item[data-path]:not([data-send-state=\"sending\"])"));
+  if (!items.length) { toast("没有可发送的文件"); return; }
   const targets = requireTargets();
   if (!targets) return;
+  // 先整体置为发送中，防止连点导致同一文件被发送两轮
   for (const el of items) {
-    const path = el.dataset.path;
     el.dataset.sendState = "sending";
     el.querySelector(".file-status").textContent = "";
+  }
+  refreshSendButton();
+  for (const el of items) {
+    const path = el.dataset.path;
     let failed = false;
-    // 外层按设备、内层按文件串行：同一台设备内的分块顺序不能乱
     for (const deviceId of targets) {
       try {
         await sendOneFile(el, path, deviceId);
@@ -536,56 +542,38 @@ function setTargetStatus(el, deviceId, text, cls) {
 }
 
 async function sendOneFile(el, path, deviceId) {
-  const name = path.split(/[\\/]/).pop() || "file";
-  const size = await invoke("get_file_size", { path });
+  // 电脑端只签发下载链接，真正的字节由手机浏览器走 HTTP 直接拉取：
+  // 手机不再把整份文件堆进内存，也不受 WebSocket 20 秒写入超时影响。
+  const offer = await invoke("prepare_download", { path });
   const id = "dl-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   const key = `${deviceId}:${id}`;
-  state.sending.set(key, { id, deviceId, name, size, sent: 0, el });
+  state.sending.set(key, { id, deviceId, name: offer.name, size: offer.size, el });
 
   const info = el.querySelector(".file-info");
-  const sizeEl = info.querySelector(".file-size");
-  let progress = info.querySelector(".progress");
-  if (!progress) {
-    progress = document.createElement("div");
-    progress.className = "progress";
-    progress.innerHTML = "<div></div>";
-    info.appendChild(progress);
-  }
-  const bar = progress.querySelector("div");
-  sizeEl.textContent = formatSize(size);
-  setTargetStatus(el, deviceId, "发送中…");
+  info.querySelector(".progress")?.remove();
+  info.querySelector(".file-size").textContent = formatSize(offer.size);
+  setTargetStatus(el, deviceId, "正在发送下载链接…");
 
   try {
-    enqueue(deviceId, { type: "file-meta", id, name, size });
+    enqueue(deviceId, {
+      type: "file-offer",
+      id,
+      name: offer.name,
+      size: offer.size,
+      url: offer.url,
+    });
     await enqueueAndWait(deviceId);
-
-    let offset = 0;
-    while (true) {
-      const chunk = await invoke("read_file_chunk", { path, offset });
-      enqueue(deviceId, { type: "file-chunk", id, seq: Math.floor(offset / MAX_CHUNK), data: chunk.data });
-      await enqueueAndWait(deviceId);
-      state.sending.get(key).sent = chunk.next_offset;
-      const pct = Math.round((chunk.next_offset * 100) / Math.max(1, size));
-      bar.style.width = pct + "%";
-      setTargetStatus(el, deviceId, `已发送 ${pct}%`);
-      offset = chunk.next_offset;
-      if (chunk.eof) break;
-    }
-
-    enqueue(deviceId, { type: "file-complete", id });
-    await enqueueAndWait(deviceId);
-    // 不再用定时器假装成功：只有手机回 file-ack 才标「已送达」
-    setTargetStatus(el, deviceId, "等待手机确认…");
+    setTargetStatus(el, deviceId, "已发送下载链接，请在手机上点「下载」");
   } catch (e) {
     // 发送失败时清掉这条记录，避免 state.sending 长期引用已结束的 DOM。
     state.sending.delete(key);
     throw e;
   }
 
-  // 手机中途消失可能永远不回 file-ack：超时后收起记录，避免无限堆积。
+  // 手机收到链接后可能过一会儿才点；超时只收起记录，链接本身 24 小时内仍可用。
   setTimeout(() => {
     if (state.sending.delete(key)) {
-      setTargetStatus(el, deviceId, "未收到手机确认", "err");
+      setTargetStatus(el, deviceId, "已发送链接，等待手机下载");
     }
   }, 60000);
 }

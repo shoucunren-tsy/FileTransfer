@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
-use warp::Filter;
+use warp::{Filter, Reply};
 
 use crate::state::{
     AppState, Device, DEFAULT_PORT, MAX_CLIPBOARD_TEXT, MAX_DEVICES, SINK_BUFFER,
@@ -118,6 +119,174 @@ fn static_response(
         .unwrap()
 }
 
+/// 下载文件的 Content-Type；未知类型按二进制交给浏览器保存。
+fn content_type_for(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    match lower.rsplit('.').next().unwrap_or("") {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "txt" => "text/plain; charset=utf-8",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+/// RFC 5987 编码，让中文文件名在 Content-Disposition 里保持原样。
+fn rfc5987_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 同时给不支持 filename* 的老浏览器一个 ASCII 回退名。
+fn content_disposition(name: &str) -> String {
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if fallback.trim().is_empty() {
+        "download".to_string()
+    } else {
+        fallback
+    };
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        rfc5987_encode(name)
+    )
+}
+
+#[derive(Debug, PartialEq)]
+enum RangeSpec {
+    Full,
+    /// 闭区间 [start, end]。
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+/// 解析单段 Range。多段 Range 只取第一段（浏览器取视频通常只发单段）。
+/// 格式错误按 RFC 7233 忽略 Range，退回完整响应。
+fn parse_range(header: Option<&str>, total: u64) -> RangeSpec {
+    let Some(raw) = header else {
+        return RangeSpec::Full;
+    };
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return RangeSpec::Full;
+    };
+    let Some(first) = spec.split(',').next() else {
+        return RangeSpec::Full;
+    };
+    let Some((start_text, end_text)) = first.trim().split_once('-') else {
+        return RangeSpec::Full;
+    };
+    if total == 0 {
+        return RangeSpec::Unsatisfiable;
+    }
+    if start_text.trim().is_empty() {
+        // 后缀范围：最后 N 字节
+        let Ok(n) = end_text.trim().parse::<u64>() else {
+            return RangeSpec::Full;
+        };
+        if n == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        let n = n.min(total);
+        return RangeSpec::Partial(total - n, total - 1);
+    }
+    let Ok(start) = start_text.trim().parse::<u64>() else {
+        return RangeSpec::Full;
+    };
+    if start >= total {
+        return RangeSpec::Unsatisfiable;
+    }
+    let end = if end_text.trim().is_empty() {
+        total - 1
+    } else {
+        match end_text.trim().parse::<u64>() {
+            Ok(v) => v.min(total - 1),
+            Err(_) => return RangeSpec::Full,
+        }
+    };
+    if end < start {
+        return RangeSpec::Full;
+    }
+    RangeSpec::Partial(start, end)
+}
+
+/// 给下载响应统一加安全头、长度、文件名与 Range 信息。
+fn apply_download_headers(
+    resp: &mut warp::reply::Response,
+    name: &str,
+    start: u64,
+    len: u64,
+    total: u64,
+    status: http::StatusCode,
+) {
+    use http::header::HeaderValue;
+
+    let headers = resp.headers_mut();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for(name)),
+    );
+    headers.insert(
+        http::header::CONTENT_LENGTH,
+        HeaderValue::from_str(&len.to_string()).unwrap(),
+    );
+    headers.insert("accept-ranges", HeaderValue::from_static("bytes"));
+    headers.insert(
+        http::header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&content_disposition(name)).unwrap(),
+    );
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if status == http::StatusCode::PARTIAL_CONTENT {
+        headers.insert(
+            http::header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, start + len - 1, total))
+                .unwrap(),
+        );
+    }
+    *resp.status_mut() = status;
+}
+
 /// 手机页面额外加 CSP：只允许加载同源脚本，禁止外链与内联脚本。
 fn page_response(content: &'static str) -> http::Response<&'static str> {
     secure_builder()
@@ -157,6 +326,110 @@ pub fn run(state: Arc<RwLock<AppState>>) {
     let app_js = warp::path("app.js")
         .map(|| static_response(MOBILE_APP_JS, "application/javascript; charset=utf-8"));
 
+    // 电脑→手机：手机用浏览器直接下载原文件，支持 Range 续传。
+    // 令牌不可猜，且必须带上当前会话号，换会话后旧链接立即失效。
+    let download = warp::path("dl")
+        .and(warp::path::param::<String>())
+        .and(warp::path::end())
+        .and(warp::query::<HashMap<String, String>>())
+        .and(warp::method())
+        .and(warp::header::optional::<String>("range"))
+        .and(with_state(state.clone()))
+        .and_then(
+            |token: String,
+             q: HashMap<String, String>,
+             method: http::Method,
+             range: Option<String>,
+             state: Arc<RwLock<AppState>>| async move {
+                if method != http::Method::GET && method != http::Method::HEAD {
+                    let mut resp = http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    resp.headers_mut()
+                        .insert("allow", http::header::HeaderValue::from_static("GET, HEAD"));
+                    return Ok::<_, warp::Rejection>(resp);
+                }
+                let session = q.get("session").cloned().unwrap_or_default();
+                let entry = {
+                    let s = state.read().await;
+                    if session.is_empty() || session != s.session_id {
+                        return Err(warp::reject::custom(InvalidSession));
+                    }
+                    s.resolve_download(&token)
+                };
+                let Some((path, name)) = entry else {
+                    return Err(warp::reject::not_found());
+                };
+                let meta = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|_| warp::reject::not_found())?;
+                if !meta.is_file() {
+                    return Err(warp::reject::not_found());
+                }
+                let total = meta.len();
+                let (start, len, status) = match parse_range(range.as_deref(), total) {
+                    RangeSpec::Full => (0, total, http::StatusCode::OK),
+                    RangeSpec::Partial(start, end) => {
+                        (start, end - start + 1, http::StatusCode::PARTIAL_CONTENT)
+                    }
+                    RangeSpec::Unsatisfiable => {
+                        let mut resp = http::StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                        let headers = resp.headers_mut();
+                        headers.insert(
+                            http::header::CONTENT_RANGE,
+                            http::header::HeaderValue::from_str(&format!("bytes */{total}"))
+                                .unwrap(),
+                        );
+                        headers.insert(
+                            "accept-ranges",
+                            http::header::HeaderValue::from_static("bytes"),
+                        );
+                        return Ok::<_, warp::Rejection>(resp);
+                    }
+                };
+                if method == http::Method::HEAD {
+                    let mut resp = warp::reply::reply().into_response();
+                    apply_download_headers(&mut resp, &name, start, len, total, status);
+                    return Ok::<_, warp::Rejection>(resp);
+                }
+
+                let mut file = tokio::fs::File::open(&path)
+                    .await
+                    .map_err(|_| warp::reject::not_found())?;
+                file.seek(std::io::SeekFrom::Start(start))
+                    .await
+                    .map_err(|_| warp::reject::not_found())?;
+                log::info!(
+                    "手机开始下载：{}（{} 字节，起止 {}-{}）",
+                    name,
+                    total,
+                    start,
+                    start + len - 1
+                );
+
+                // 流式读取：每次最多 256 KiB，绝不把整份文件塞进内存。
+                let body_stream =
+                    futures_util::stream::unfold((file, len), |(mut file, remain)| async move {
+                        if remain == 0 {
+                            return None;
+                        }
+                        let mut buf = vec![0u8; remain.min(256 * 1024) as usize];
+                        match file.read(&mut buf).await {
+                            Ok(0) => None,
+                            Ok(n) => {
+                                buf.truncate(n);
+                                Some((
+                                    Ok::<Vec<u8>, std::io::Error>(buf),
+                                    (file, remain - n as u64),
+                                ))
+                            }
+                            Err(e) => Some((Err(e), (file, 0))),
+                        }
+                    });
+                let mut resp = warp::reply::stream(body_stream).into_response();
+                apply_download_headers(&mut resp, &name, start, len, total, status);
+                Ok::<_, warp::Rejection>(resp)
+            },
+        );
+
     let ws_route = warp::path("ws")
         .and(warp::addr::remote())
         .and(warp::ws())
@@ -169,24 +442,25 @@ pub fn run(state: Arc<RwLock<AppState>>) {
             },
         );
 
-    let routes =
-        page.or(qrcode_js)
-            .or(app_js)
-            .or(ws_route)
-            .recover(|err: warp::Rejection| async move {
-                let code = if err.find::<InvalidSession>().is_some() {
-                    http::StatusCode::FORBIDDEN
-                } else {
-                    http::StatusCode::NOT_FOUND
-                };
-                Ok::<_, Infallible>(
-                    http::Response::builder()
-                        .status(code)
-                        .header("Content-Type", "text/plain; charset=utf-8")
-                        .body("Not allowed")
-                        .unwrap(),
-                )
-            });
+    let routes = page
+        .or(qrcode_js)
+        .or(app_js)
+        .or(ws_route)
+        .or(download)
+        .recover(|err: warp::Rejection| async move {
+            let code = if err.find::<InvalidSession>().is_some() {
+                http::StatusCode::FORBIDDEN
+            } else {
+                http::StatusCode::NOT_FOUND
+            };
+            Ok::<_, Infallible>(
+                http::Response::builder()
+                    .status(code)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .body("Not allowed")
+                    .unwrap(),
+            )
+        });
 
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     rt.block_on(async move {
@@ -205,6 +479,7 @@ fn spawn_cleanup(state: Arc<RwLock<AppState>>) {
             let files = {
                 let mut s = state.write().await;
                 s.prune_allowed_paths();
+                s.prune_download_tokens();
                 let (changed, files) = s.prune_stale();
                 if changed {
                     s.emit_devices();
@@ -585,6 +860,70 @@ async fn retire_device(state: &Arc<RwLock<AppState>>, id: u64) {
         let _ = d.sink.try_send(Message::Close(None));
         log::info!("设备已断开：{} ({})", d.name, id);
         remove_temp_files(files).await;
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn range_full_and_partial() {
+        assert_eq!(parse_range(None, 100), RangeSpec::Full);
+        assert_eq!(
+            parse_range(Some("bytes=0-9"), 100),
+            RangeSpec::Partial(0, 9)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=90-"), 100),
+            RangeSpec::Partial(90, 99)
+        );
+        // 结束位置越界时收敛到文件末尾
+        assert_eq!(
+            parse_range(Some("bytes=90-999"), 100),
+            RangeSpec::Partial(90, 99)
+        );
+        // 多段只取第一段
+        assert_eq!(
+            parse_range(Some("bytes=10-19,30-39"), 100),
+            RangeSpec::Partial(10, 19)
+        );
+    }
+
+    #[test]
+    fn range_suffix_and_unsatisfiable() {
+        assert_eq!(
+            parse_range(Some("bytes=-10"), 100),
+            RangeSpec::Partial(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-500"), 100),
+            RangeSpec::Partial(0, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=100-"), 100),
+            RangeSpec::Unsatisfiable
+        );
+        assert_eq!(parse_range(Some("bytes=-0"), 100), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range(None, 0), RangeSpec::Full);
+        assert_eq!(parse_range(Some("bytes=0-"), 0), RangeSpec::Unsatisfiable);
+    }
+
+    #[test]
+    fn range_malformed_falls_back_to_full() {
+        assert_eq!(parse_range(Some("items=0-9"), 100), RangeSpec::Full);
+        assert_eq!(parse_range(Some("bytes=abc"), 100), RangeSpec::Full);
+        assert_eq!(parse_range(Some("bytes=9-3"), 100), RangeSpec::Full);
+    }
+
+    #[test]
+    fn content_disposition_keeps_chinese_name() {
+        let value = content_disposition("武汉，过江去.mp4");
+        assert!(value.starts_with("attachment; filename=\""));
+        assert!(value.contains("filename*=UTF-8''"));
+        // 中文按 UTF-8 字节百分号编码，不出现原始控制字符
+        assert!(value.contains("%E6%AD%A6%E6%B1%89"));
+        assert!(!value.contains('\r') && !value.contains('\n'));
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "drop-app"
-version = "0.2.0"
+version = "0.3.0"
 description = "跨平台桌面文件传输助手"
 authors = ["Drop App Contributors"]
 edition = "2021"

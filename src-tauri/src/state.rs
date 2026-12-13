@@ -22,6 +22,10 @@ pub const ALLOWED_PATH_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// 发给手机的发送队列容量，手机读得慢时形成背压。
 pub const SINK_BUFFER: usize = 64;
+/// 下载令牌有效期：手机收到链接后可能过一会儿才点下载。
+pub const DOWNLOAD_TOKEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 下载令牌数量上限，防止长时间运行后无限增长。
+pub const MAX_DOWNLOAD_TOKENS: usize = 500;
 
 pub type MessageSender = Sender<Message>;
 
@@ -63,6 +67,14 @@ pub struct ServerInfo {
     pub max_devices: usize,
 }
 
+/// 一条电脑→手机的下载令牌。手机用带令牌的 URL 直接从本机 HTTP 服务取文件，
+/// 不再走 WebSocket 分块，避免手机把整份文件堆在内存里。
+pub struct DownloadToken {
+    pub path: PathBuf,
+    pub name: String,
+    pub granted: Instant,
+}
+
 /// 正在接收的手机上传传输。
 pub struct TransferState {
     /// 发起该传输的设备 ID；设备断开或换会话时据此回收临时文件。
@@ -87,6 +99,8 @@ pub struct AppState {
     pub allowed_read_paths: HashMap<PathBuf, Instant>,
     /// 手机上传文件的临时写入状态：transfer_id -> 传输状态。
     pub active_transfers: HashMap<String, TransferState>,
+    /// 电脑→手机的 HTTP 下载令牌。
+    pub download_tokens: HashMap<String, DownloadToken>,
     pub download_dir: PathBuf,
 }
 
@@ -102,7 +116,44 @@ impl AppState {
             devices: BTreeMap::new(),
             allowed_read_paths: HashMap::new(),
             active_transfers: HashMap::new(),
+            download_tokens: HashMap::new(),
             download_dir,
+        }
+    }
+
+    /// 登记一个下载令牌；条目过多时先清过期项，仍超限就丢弃最旧的。
+    pub fn add_download_token(&mut self, token: String, path: PathBuf, name: String) {
+        self.download_tokens.insert(
+            token,
+            DownloadToken {
+                path,
+                name,
+                granted: Instant::now(),
+            },
+        );
+        if self.download_tokens.len() > MAX_DOWNLOAD_TOKENS {
+            self.prune_download_tokens();
+        }
+    }
+
+    /// 令牌有效且文件仍存在时返回 (路径, 文件名)。
+    pub fn resolve_download(&self, token: &str) -> Option<(PathBuf, String)> {
+        let entry = self.download_tokens.get(token)?;
+        if entry.granted.elapsed() >= DOWNLOAD_TOKEN_TTL || !entry.path.is_file() {
+            return None;
+        }
+        Some((entry.path.clone(), entry.name.clone()))
+    }
+
+    /// 清理过期令牌；仍超上限时按签发时间丢弃最旧的。
+    pub fn prune_download_tokens(&mut self) {
+        self.download_tokens
+            .retain(|_, t| t.granted.elapsed() < DOWNLOAD_TOKEN_TTL);
+        if self.download_tokens.len() > MAX_DOWNLOAD_TOKENS {
+            let mut items: Vec<(String, DownloadToken)> = self.download_tokens.drain().collect();
+            items.sort_by_key(|a| std::cmp::Reverse(a.1.granted));
+            items.truncate(MAX_DOWNLOAD_TOKENS);
+            self.download_tokens = items.into_iter().collect();
         }
     }
 

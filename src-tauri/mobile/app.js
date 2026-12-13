@@ -29,7 +29,6 @@
   // 达到设备上限 / 被新页面替换时停止重连，否则会被拒后无限重试
   var fatal = false;
   var MAX_CHUNK = 512 * 1024;
-  var transferProgress = {};   // id -> {name, size, received, parts: []}
   var uploadProgress = {};     // id -> {name, size, sent, itemEl, barEl, textEl}
 
   function setStatus(text, ok) {
@@ -175,18 +174,8 @@
       case "ping":
         send({ type: "pong" });
         break;
-      case "file-meta":
-        transferProgress[msg.id] = { name: msg.name, size: msg.size, received: 0, parts: [] };
-        break;
-      case "file-chunk":
-        var t = transferProgress[msg.id];
-        if (t) {
-          t.parts.push(msg.data);
-          t.received += estimateBytes(msg.data);
-        }
-        break;
-      case "file-complete":
-        finishDownload(msg.id);
+      case "file-offer":
+        addOfferItem(msg);
         break;
       case "file-ack":
         handleUploadAck(msg);
@@ -228,46 +217,6 @@
     showToast(text);
   }
 
-  function estimateBytes(b64) {
-    return Math.floor(b64.length * 3 / 4);
-  }
-
-  function finishDownload(id) {
-    var t = transferProgress[id];
-    if (!t) return;
-    // 按分块转成多个 ArrayBuffer，避免拼成一条超大二进制字符串把手机内存打爆
-    var buffers = [];
-    var total = 0;
-    try {
-      for (var i = 0; i < t.parts.length; i++) {
-        var bin = atob(t.parts[i]);
-        var arr = new Uint8Array(bin.length);
-        for (var j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
-        buffers.push(arr);
-        total += arr.length;
-      }
-    } catch (e) {
-      showToast("文件解码失败");
-      send({ type: "file-ack", id: id, status: "error", message: "手机端解码失败" });
-      delete transferProgress[id];
-      return;
-    }
-    var name = t.name || "received-file";
-    var blob = new Blob(buffers, { type: guessMime(name) });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
-
-    addDownloadItem(name, total);
-    delete transferProgress[id];
-    send({ type: "file-ack", id: id, status: "ok" });
-  }
-
   // 电脑确认接收结果：成功才真正标成完成，失败保留记录并提示原因
   function handleUploadAck(msg) {
     var p = uploadProgress[msg.id];
@@ -304,32 +253,46 @@
     delete uploadProgress[id];
   }
 
-  // 按扩展名给 MIME，让手机浏览器对图片/音视频/ PDF 走预览而不是纯下载
-  function guessMime(name) {
-    var lower = String(name || "").toLowerCase();
-    if (/\.png$/.test(lower)) return "image/png";
-    if (/\.jpe?g$/.test(lower)) return "image/jpeg";
-    if (/\.gif$/.test(lower)) return "image/gif";
-    if (/\.webp$/.test(lower)) return "image/webp";
-    if (/\.bmp$/.test(lower)) return "image/bmp";
-    if (/\.svg$/.test(lower)) return "image/svg+xml";
-    if (/\.pdf$/.test(lower)) return "application/pdf";
-    if (/\.mp4$/.test(lower)) return "video/mp4";
-    if (/\.webm$/.test(lower)) return "video/webm";
-    if (/\.mp3$/.test(lower)) return "audio/mpeg";
-    if (/\.m4a$/.test(lower)) return "audio/mp4";
-    if (/\.txt$/.test(lower)) return "text/plain";
-    return "application/octet-stream";
-  }
-
-  function addDownloadItem(name, size) {
+  // 电脑发来下载链接：用浏览器原生下载，服务端流式读文件，手机不占内存。
+  function addOfferItem(msg) {
+    var url = String(msg.url || "");
+    // 后端给相对路径，拼上手机打开页面时的 origin（IP 变了也能跟着走）。
+    if (url.charAt(0) === "/") url = location.origin + url;
     var empty = downloadList.querySelector(".empty");
     if (empty) empty.remove();
+
     var item = document.createElement("div");
     item.className = "file-item";
-    var sizeText = formatSize(size);
-    item.innerHTML = '<span class="file-name">' + escapeHtml(name) + '</span><span class="muted">' + sizeText + "</span>";
-    downloadList.appendChild(item);
+
+    var label = document.createElement("span");
+    label.className = "file-name";
+    label.textContent = msg.name || "文件";
+
+    var meta = document.createElement("span");
+    meta.className = "muted";
+    meta.textContent = formatSize(msg.size || 0);
+
+    // 用 a[target=_blank]：下载失败时也不会把当前页面顶掉。
+    var link = document.createElement("a");
+    link.textContent = "下载";
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.style.cssText =
+      "display:inline-block;border-radius:10px;padding:9px 14px;font-size:14px;" +
+      "font-weight:600;background:#eef2ff;color:#2563eb;text-decoration:none;";
+    var acked = false;
+    link.addEventListener("click", function () {
+      if (acked) return;
+      acked = true;
+      send({ type: "file-ack", id: msg.id, status: "ok", message: "download-started" });
+    });
+
+    item.appendChild(label);
+    item.appendChild(meta);
+    item.appendChild(link);
+    downloadList.insertBefore(item, downloadList.firstChild);
+    showToast("电脑发来文件：" + (msg.name || "文件"));
   }
 
   function showClipboard(text) {
@@ -478,12 +441,6 @@
     if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
     if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
     return (n / 1073741824).toFixed(2) + " GB";
-  }
-
-  function escapeHtml(s) {
-    return s.replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
   }
 
   var toastTimer = null;

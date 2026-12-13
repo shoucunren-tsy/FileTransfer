@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,7 +9,6 @@ use tokio::sync::RwLock;
 
 use crate::state::{AppState, TransferState, MAX_FILE_SIZE};
 
-pub const CHUNK_SIZE: u64 = 512 * 1024; // 与前端保持一致
 /// 同时接收的上传数量上限。
 const MAX_ACTIVE_TRANSFERS: usize = 64;
 /// 同时接收的上传总大小上限（防止恶意客户端靠数量撑爆磁盘）。
@@ -20,16 +19,19 @@ const MAX_FILENAME_CHARS: usize = 180;
 const MAX_TEMP_NAME_CHARS: usize = 80;
 
 #[derive(serde::Serialize)]
-pub struct FileChunk {
-    pub data: String, // base64
-    pub next_offset: u64,
-    pub eof: bool,
-}
-
-#[derive(serde::Serialize)]
 pub struct PickResult {
     pub paths: Vec<String>,
     pub error: Option<String>,
+}
+
+/// 电脑→手机的下载信息：手机拿到 url 后用浏览器直接下载原文件。
+#[derive(serde::Serialize)]
+pub struct DownloadInfo {
+    pub token: String,
+    /// 相对路径（含 session），手机端拼上自己打开页面时的 origin。
+    pub url: String,
+    pub name: String,
+    pub size: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -129,65 +131,51 @@ pub async fn get_clipboard_payload(
     })
 }
 
-/// 读取用户通过原生对话框选择的文件的一个分块（base64）。
+/// 为已授权的文件签发一次性下载令牌。
+/// 之后手机只需用浏览器 GET 这个 URL，电脑侧流式读文件，不再经 WebSocket 分块。
 #[tauri::command]
-pub async fn read_file_chunk(
+pub async fn prepare_download(
     path: String,
-    offset: u64,
     state: tauri::State<'_, Arc<RwLock<AppState>>>,
-) -> Result<FileChunk, String> {
+) -> Result<DownloadInfo, String> {
     let p = PathBuf::from(&path);
-    {
+    let meta = {
         let s = state.read().await;
         if !s.allowed_read_paths.contains_key(&p) {
             return Err("未授权的文件路径".into());
         }
+        std::fs::metadata(&p).map_err(|e| format!("读取文件信息失败: {e}"))?
+    };
+    if !meta.is_file() {
+        return Err("只能发送文件".into());
     }
-    tokio::task::spawn_blocking(move || read_chunk_blocking(&p, offset))
-        .await
-        .map_err(|e| format!("读取任务失败: {e}"))?
-}
-
-fn read_chunk_blocking(p: &Path, offset: u64) -> Result<FileChunk, String> {
-    let meta = std::fs::metadata(p).map_err(|e| format!("读取文件信息失败: {e}"))?;
     if meta.len() > MAX_FILE_SIZE {
         return Err("文件超过 5 GiB 限制".into());
     }
-    let mut f = OpenOptions::new()
-        .read(true)
-        .open(p)
-        .map_err(|e| format!("打开文件失败: {e}"))?;
-    f.seek(std::io::SeekFrom::Start(offset))
-        .map_err(|e| format!("定位文件失败: {e}"))?;
-    let mut buf = vec![0u8; CHUNK_SIZE as usize];
-    let n = f.read(&mut buf).map_err(|e| format!("读取文件失败: {e}"))?;
-    buf.truncate(n);
-    let data = base64::engine::general_purpose::STANDARD.encode(&buf);
-    let next = offset + n as u64;
-    Ok(FileChunk {
-        data,
-        next_offset: next,
-        eof: next >= meta.len(),
+    // 下载响应头里直接放文件名，先按 Windows 规则洗一遍，杜绝 CRLF 注入。
+    let name = sanitize_filename(
+        &p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    let (token, url) = {
+        let mut s = state.write().await;
+        let token = loop {
+            let candidate = crate::session::new_download_token();
+            if !s.download_tokens.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let url = format!("/dl/{}?session={}", token, s.session_id);
+        s.add_download_token(token.clone(), p.clone(), name.clone());
+        (token, url)
+    };
+    Ok(DownloadInfo {
+        token,
+        url,
+        name,
+        size: meta.len(),
     })
-}
-
-#[tauri::command]
-pub async fn get_file_size(
-    path: String,
-    state: tauri::State<'_, Arc<RwLock<AppState>>>,
-) -> Result<u64, String> {
-    let p = PathBuf::from(&path);
-    {
-        let s = state.read().await;
-        if !s.allowed_read_paths.contains_key(&p) {
-            return Err("未授权的文件路径".into());
-        }
-    }
-    let meta = std::fs::metadata(&p).map_err(|e| format!("读取文件信息失败: {e}"))?;
-    if meta.len() > MAX_FILE_SIZE {
-        return Err("文件超过 5 GiB 限制".into());
-    }
-    Ok(meta.len())
 }
 
 #[tauri::command]
