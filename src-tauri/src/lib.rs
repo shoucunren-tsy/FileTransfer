@@ -93,9 +93,15 @@ pub fn run() {
 /// MSI 已安装规则时不重复修改；便携运行且规则缺失时尝试放行服务端口范围。
 #[cfg(target_os = "windows")]
 fn ensure_windows_firewall_rule() {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    // netsh 是控制台程序；GUI 程序直接拉起会闪一个黑色控制台窗口。
+    // CREATE_NO_WINDOW 让子进程不创建控制台，避免每次启动闪黑窗。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let existing = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "advfirewall",
             "firewall",
@@ -110,6 +116,7 @@ fn ensure_windows_firewall_rule() {
     }
 
     let add = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "advfirewall",
             "firewall",
